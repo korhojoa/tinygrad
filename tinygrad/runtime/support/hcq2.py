@@ -97,6 +97,14 @@ def _is_link_patch(w:UOp) -> bool:
   return all(_is_link_patch(s) for s in w.src)
 
 def patch(buf:UOp, rows:Sequence[tuple[int|UOp, UOp]], blob:bytes|None=None) -> UOp:
+  # over usb every runtime word costs a control transfer: patch a host mirror and send the whole buffer as one stream
+  if blob is not None and isinstance(dev:=buf.device, str) and getattr(Device[dev], "is_usb", False) and \
+     not all(_is_link_patch(w) for _, w in rows):
+    mirror = UOp.alloc((buf.max_numel(),), buf.dtype, device=HCQ_RUNTIME_DEV.device, name="usb_mirror")
+    filled = patch(mirror, rows, blob)
+    zero, nbytes = UOp.const(0, dtypes.int), UOp.const(buf.max_numel() * buf.dtype.itemsize, dtypes.uint64)
+    sent = UOp.custom_function("memcpy", dtype=dtypes.uint64).call(buf.index(zero), filled.index(zero), nbytes) # after buf's deps, like the stores
+    return buf.after(sent)
   # group into stacks based on dtype, alignment, is_link (rt/lt can't share a store) and ranges (a ranged offset is a loop)
   keys = [(w.dtype, (u:=sint_to_uop(o)).vmin % w.dtype.itemsize, _is_link_patch(w), tuple(u.ranges)) for o, w in rows]
   groups = [(key, [row for row, k in zip(rows, keys) if k == key]) for key in dedup(keys)]
